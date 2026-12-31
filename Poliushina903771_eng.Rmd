@@ -1,0 +1,1380 @@
+---
+title: "Predicting the Success of Turkish Crowdfunding Campaigns"
+subtitle: "Statistical Inference and Learning"
+date: "September 2026"
+output:
+  html_document:
+    toc: true 
+    toc_float: true
+    number_sections: true
+    code_folding: show #чтобы моòно было сворачивать и разворачивать код 
+    theme: flatly
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set( # глобальные настройки
+  echo = TRUE, # код отображается 
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+```{r install-packages, eval=FALSE}  
+# Run this chunk once to install the required packages.
+# eval = FALSE to not run every time the file is knitted.
+install.packages(c(
+  "tidyverse", #манипуляции с данными (фильтрация, группировка, выбор) и графики
+  "janitor", #очистка имен, ипользуется один раз в самом начале: функция clean_names() превращает турецкие названия столбцов из CSV с пробелами и заглавными буквами в аккуратный формат с нижними подчеркиваниями
+  "caret", #разбиение выборки и матрицы ошибок, в проекте используется для трех ключевых задач: стратифицированное разбиение выборки на train/test (createDataPartition), создание фолдов для 10-кратной кросс-валидации (createFolds), расчет матриц ошибок и метрик вроде Sensitivity/Specificity (confusionMatrix).
+  "broom", #красивый вывод таблиц моделей. Используется в финале, чтобы достать из пошаговой модели отношения шансов, доверительные интервалы и p-value для интерпретации.
+  "scales", # отвечает за красивое форматирование осей и подписей на графиках (проценты, валюты, разделители тысяч)
+  "tibble", #современный формат таблиц в R (улучшенный data.frame, который аккуратнее выводится в консоль и не обрезает типы данных), tibble уже входит в состав tidyverse
+  "forcats", # инструмент для работы с категориальными переменными (факторами), orcats::fct_recode() — переименовывает турецкую категорию в английскую, forcats::fct_lump_min() — объединяет редкие категории в общую группу "Other", чтобы модель не переобучалась на единичных случаях, forcats::fct_expand() — гарантирует наличие уровня "Other" во всех факторах для корректного сопоставления обучающей и тестовой выборок. (Также входит в tidyverse)
+  "glmnet", #регуляризация Lasso/Ridge
+  "rmarkdown", # движок, который превращает твой .Rmd-файл (текст + чанки кода + графики) в итоговый интерактивный HTML-отчет. Внутри самих чанков его функции не вызываются, но без установленного пакета не сработает кнопка Knit.
+  "pROC" #ROC-кривые и AUC
+))
+```
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(janitor)
+  library(caret)
+  library(broom)
+  library(scales)
+  library(tibble)
+  library(forcats)
+  library(rmarkdown)
+  library(glmnet)
+  library(pROC)
+  
+  library(dplyr)
+})
+```
+
+
+```{r}
+# Read the dataset
+
+df <- read.csv(
+  "turkishCF_english-v2.csv",
+  sep = ";",
+  fileEncoding = "UTF-8-BOM",
+  stringsAsFactors = FALSE
+)
+
+df <- df %>%
+  clean_names()
+
+dim(df)
+head(df)
+```
+
+```{r}
+# Columns and missing values
+
+names(df) # выводит названия столбцов
+
+colSums(is.na(df)) #проверяет сколько пропусков в каждом из столбцов 
+
+table(df$success_status) #проверяет баланс целевой переменной (статус успешности)
+```
+
+```{r}
+# Clean the response variable
+
+df <- df %>%
+  mutate(
+    success = ifelse(success_status == "successful", "Yes", "No"),
+    success = factor(success, levels = c("No", "Yes"))
+  )
+
+table(df$success)
+```
+
+```{r}
+# Exploratory Data Analysis (for the report)
+
+ggplot(df, aes(x = success)) +
+  geom_bar() +
+  geom_text(
+    stat = "count",
+    aes(label = after_stat(count)),
+    vjust = -0.4
+  ) +
+  labs(
+    title = "Distribution of Crowdfunding Campaign Outcomes",
+    x = "Campaign Outcome",
+    y = "Number of Campaigns"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Drop columns that should not enter the model
+
+df_model <- df %>%
+  select(
+    -id, #Уникальные идентификаторы и сырой текст (не несут статистической пользы в обычной регрессии, так как уникальны почти для каждой строки): порядковый номер записи.
+    -project_title, # название проекта.
+    -creator_name, # имя/ник автора проекта
+    -project_description, # длинный текстовый текст описания кампании (его длина уже учтена отдельно в числовой колонке
+    -start_date, # Сырые даты (избыточны, так как их суть уже переведена в числа): 
+    -end_date, # Сырые даты (избыточны, так как их суть уже переведена в числа): -start_date и -end_date — даты старта и окончания. Длительность кампании уже посчитана в duration_days, а год — в year.
+    -success_status, # Защита от утечки данных (Data Leakage) и дубликат целевой переменной: -success_status — исходный турецкий статус успеха, который мы уже заменили на фактор success. Если его оставить, модель просто «спишет» ответ с вероятностью 100%.
+    -amount_raised, # -amount_raised (собранная сумма) и -funding_percentage (процент сбора от цели) — эти данные появляются только после завершения кампании
+    -funding_percentage # и напрямую определяют успех (funding_percentage >= 100% = успех). Если оставить их, модель будет жульничать, зная исход заранее.
+  ) %>%
+  drop_na()  # стоит ли делать это тут? 
+```
+
+```{r}
+# Convert categorical variables to factors
+
+df_model <- df_model %>%
+  mutate(
+    across(
+      c(
+        platform_name,
+        crowdfunding_type, # тип краудфандинга
+        category,
+        funding_model, # схема финансирования: «всё или ничего» / «гибкая»
+        creator_gender, # пол автора
+        location, # город
+        region, # регион
+        promo_video,
+        website,
+        social_media
+      ),
+      as.factor
+    )
+  )
+
+str(df_model)
+```
+
+```{r}
+
+# столбцы для проверки уровней и доли успеха
+cat_cols <- c(
+  "platform_name",
+  "crowdfunding_type",
+  "category",
+  "funding_model",
+  "creator_gender",
+  "region"
+)
+
+# Функция для полного вывода распределения уровней по одной переменной
+inspect_levels <- function(data, col_name) {
+  data %>%
+    mutate(
+      level = ifelse(
+        is.na(.data[[col_name]]),
+        "(NA / missing)",
+        as.character(.data[[col_name]])
+      )
+    ) %>%
+    group_by(level) %>%
+    summarise(
+      n = n(),
+      n_success = sum(success == "Yes", na.rm = TRUE),
+      success_rate_pct = round(mean(success == "Yes", na.rm = TRUE) * 100, 1),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(n))
+}
+
+for (col in cat_cols) {
+  cat("\n==============================\n")
+  cat("Variable:", col, "\n")
+  cat("==============================\n")
+  print(inspect_levels(df, col), n = Inf)
+}
+
+```
+```{r}
+# can see that in category n < 20 for animals, fashion, social-responsibility, dance-performance, tourism (and they have different success rates) we can try to merge them with another categories 
+
+
+df_model <- df_model %>%
+  mutate(
+    category_grouped = case_when(
+      category %in% c("film-video-photography", "music", "dance-performance", "culture-arts") ~ "culture",
+      category %in% c("technology", "design") ~ "technology_and_design",
+      category %in% c("education", "social-responsibility", "environment", "publishing") ~ "science",
+      category %in% c("sports", "health-beauty", "food-beverage", "tourism", "animals", "fashion") ~ "lifestyle",
+      TRUE ~ as.character(category) # сохраняет "other" (или другой уровень, если появится)
+    ),
+    category_grouped = as.factor(category_grouped)
+  )
+
+category_grouped_summary <- df_model %>%
+  mutate(
+    level = ifelse(
+      is.na(category_grouped),
+      "(NA / missing)",
+      as.character(category_grouped)
+    )
+  ) %>%
+  group_by(level) %>%
+  summarise(
+    n = n(),
+    n_success = sum(success == "Yes", na.rm = TRUE),
+    success_rate_pct = round(mean(success == "Yes", na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n))
+
+print(category_grouped_summary, n = Inf)
+
+
+```
+
+```{r}
+
+#also in region we can do some merges
+#Marmara n = 638 and success 30.3% I left, but all other regions merged together, "unknown" merged with the only one empty value, general left even if n = 97 because it has very different success rate (8.2%)
+
+
+
+df_model <- df_model %>%
+  mutate(
+    region_clean_chr = trimws(as.character(region)),
+    region_grouped = case_when(
+      region_clean_chr == "Marmara" ~ "Marmara",
+      region_clean_chr == "general" ~ "general",
+      is.na(region_clean_chr) | region_clean_chr == "" | tolower(region_clean_chr) == "unknown" ~ "unknown",
+      region_clean_chr %in% c(
+        "Central Anatolia",
+        "Aegean",
+        "Mediterranean",
+        "Black Sea",
+        "Southeastern Anatolia",
+        "Eastern Anatolia"
+      ) ~ "other_regions",
+      TRUE ~ "unknown"
+    ),
+    region_grouped = as.factor(region_grouped)
+  ) %>%
+  select(-region_clean_chr)
+
+region_grouped_summary <- df_model %>%
+  mutate(
+    level = ifelse(
+      is.na(region_grouped),
+      "(NA / missing)",
+      as.character(region_grouped)
+    )
+  ) %>%
+  group_by(level) %>%
+  summarise(
+    n = n(),
+    n_success = sum(success == "Yes", na.rm = TRUE),
+    success_rate_pct = round(mean(success == "Yes", na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n))
+
+print(region_grouped_summary, n = Inf)
+
+
+```
+
+```{r}
+
+names(df_model)
+
+# Drop old category and region
+df_model <- df_model %>%
+  select(
+    -category,
+    -region 
+  ) 
+
+names(df_model)
+```
+
+```{r}
+# Train/test split
+
+set.seed(2026)
+
+train_i <- createDataPartition(df_model$success, p = 0.8, list = FALSE) # криэйтдатапартитион в отличии от сампле возьмет 80% из успешных и не успешных, гарантируя что доля успеха в выборках сохранится 
+
+train_df <- df_model[train_i, ]
+test_df  <- df_model[-train_i, ]
+
+cat("Training set:", nrow(train_df), "rows\n")
+cat("Test set:", nrow(test_df), "rows\n")
+
+table(train_df$success)
+table(test_df$success)
+```
+
+
+```{r}
+# removing leakage variables and creating log transformations
+
+train_model <- train_df %>%
+  mutate(
+    log_funding_goal = log1p(funding_goal),
+    log_social_media_followers = log1p(social_media_followers)
+  ) %>%
+  select(
+    -any_of(c(
+      "id",
+      "project_title",
+      "creator_name",
+      "roject_description",
+      "start_date",
+      "end_date",
+      "success_status",
+      "amount_raised",
+      "funding_percentage",
+      "backers_count",
+      "comments_count",
+      "updates_count",
+      "location",
+      "funding_goal",
+      "social_media_followers"
+    ))
+  ) %>%
+  drop_na()
+
+test_model <- test_df %>%
+  mutate(
+    log_funding_goal = log1p(funding_goal),
+    log_social_media_followers = log1p(social_media_followers)
+  ) %>%
+  select(all_of(names(train_model))) %>%
+  drop_na()
+
+dim(train_model)
+dim(test_model)
+names(train_model)
+summary(train_model)
+```
+
+```{r}
+# Candidate model formulas
+
+form_m1 <- success ~
+  log_funding_goal +
+  duration_days +
+  platform_name +
+  crowdfunding_type +
+  category_grouped +
+  funding_model
+
+form_m2 <- success ~
+  log_funding_goal +
+  duration_days +
+  platform_name +
+  crowdfunding_type +
+  category_grouped +
+  funding_model +
+  promo_video +
+  video_length +
+  image_count +
+  faq_count +
+  rewards_count +
+  team_size +
+  website +
+  social_media +
+  social_media_count +
+  log_social_media_followers +
+  tag_count +
+  description_word_count
+
+form_m3 <- success ~
+  log_funding_goal +
+  duration_days +
+  platform_name +
+  crowdfunding_type +
+  category_grouped +
+  funding_model +
+  promo_video +
+  video_length +
+  image_count +
+  faq_count +
+  rewards_count +
+  team_size +
+  website +
+  social_media +
+  social_media_count +
+  log_social_media_followers +
+  tag_count +
+  description_word_count +
+  creator_gender +
+  region_grouped +
+  year
+
+form_m1
+form_m2
+form_m3
+```
+
+```{r}
+# Fit logistic regression candidate models
+
+m1 <- glm(form_m1, data = train_model, family = binomial)
+m2 <- glm(form_m2, data = train_model, family = binomial)
+m3 <- glm(form_m3, data = train_model, family = binomial)
+
+summary(m1)
+summary(m2)
+summary(m3)
+```
+
+```{r}
+# Compare candidate logistic models by AIC
+
+aic_results <- tibble(
+  Model = c("M1", "M2", "M3"),
+  AIC = c(
+    AIC(m1),
+    AIC(m2),
+    AIC(m3)
+  ),
+  Parameters = c(
+    length(coef(m1)), # сколько всего коэффициентов оценила модель (включая свободный член Intercept и фиктивные переменные для каждого уровня факторов)
+    length(coef(m2)),
+    length(coef(m3))
+  )
+) %>%
+  mutate(
+    Delta_AIC = AIC - min(AIC)
+  ) %>%
+  arrange(AIC)
+
+aic_results
+```
+
+```{r}
+# Numerical predictors by campaign outcome
+
+numeric_plot_data <- train_model %>%
+  select(
+    success,
+    log_funding_goal,
+    duration_days,
+    video_length,
+    image_count,
+    rewards_count,
+    team_size,
+    log_social_media_followers,
+    tag_count,
+    description_word_count
+  ) %>%
+  pivot_longer(
+    cols = -success,
+    names_to = "Predictor",
+    values_to = "Value"
+  )
+
+ggplot(
+  numeric_plot_data,
+  aes(x = success, y = Value)
+) +
+  geom_boxplot(outlier.alpha = 0.25) +
+  facet_wrap(
+    ~ Predictor,
+    scales = "free_y",
+    ncol = 3
+  ) +
+  labs(
+    title = "Numerical Campaign Characteristics by Outcome",
+    x = "Campaign Outcome",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Success rate for promotional features
+
+promo_plot_data <- train_model %>%
+  select(
+    success,
+    promo_video,
+    website,
+    social_media
+  ) %>%
+  pivot_longer(
+    cols = -success,
+    names_to = "Predictor",
+    values_to = "Level"
+  ) %>%
+  group_by(Predictor, Level) %>%
+  summarise(
+    Success_Rate = mean(success == "Yes"),
+    N = n(),
+    .groups = "drop"
+  )
+
+ggplot(
+  promo_plot_data,
+  aes(x = Level, y = Success_Rate)
+) +
+  geom_col() +
+  facet_wrap(
+    ~ Predictor,
+    scales = "free_x"
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  labs(
+    title = "Campaign Success Rate by Promotional Features",
+    x = NULL,
+    y = "Success Rate"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Success rate by campaign category
+
+category_plot <- train_model %>%
+  group_by(category_grouped) %>%
+  summarise(
+    Success_Rate = mean(success == "Yes"),
+    N = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(Success_Rate)
+
+ggplot(
+  category_plot,
+  aes(
+    x = reorder(category_grouped, Success_Rate),
+    y = Success_Rate
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  labs(
+    title = "Campaign Success Rate by Category",
+    x = "Category",
+    y = "Success Rate"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# AIC comparison plot
+
+ggplot(
+  aic_results,
+  aes(
+    x = reorder(Model, AIC),
+    y = AIC
+  )
+) +
+  geom_point(size = 5) +
+  geom_text(
+    aes(label = round(AIC, 1)),
+    nudge_y = 10,
+    size = 4
+  ) +
+  labs(
+    title = "AIC Comparison of Candidate Logistic Models",
+    x = "Model",
+    y = "AIC"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Model complexity versus AIC
+
+ggplot(
+  aic_results,
+  aes(
+    x = Parameters,
+    y = AIC,
+    label = Model
+  )
+) +
+  geom_point(size = 4) +
+  geom_text(
+    nudge_y = 8,
+    size = 4
+  ) +
+  labs(
+    title = "Model Complexity and AIC",
+    x = "Number of Estimated Parameters",
+    y = "AIC"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# ROC and AUC comparison of M1, M2 and M3
+
+prob_m1 <- predict(m1, newdata = train_model, type = "response")
+prob_m2 <- predict(m2, newdata = train_model, type = "response")
+prob_m3 <- predict(m3, newdata = train_model, type = "response")
+
+roc_m1 <- roc(
+  train_model$success,
+  prob_m1,
+  levels = c("No", "Yes"),
+  direction = "<"
+)
+
+roc_m2 <- roc(
+  train_model$success,
+  prob_m2,
+  levels = c("No", "Yes"),
+  direction = "<"
+)
+
+roc_m3 <- roc(
+  train_model$success,
+  prob_m3,
+  levels = c("No", "Yes"),
+  direction = "<"
+)
+
+auc_results <- tibble(
+  Model = c("M1", "M2", "M3"),
+  AUC = c(
+    as.numeric(auc(roc_m1)),
+    as.numeric(auc(roc_m2)),
+    as.numeric(auc(roc_m3))
+  )
+)
+
+auc_results
+```
+
+```{r}
+plot(
+  roc_m1,
+  legacy.axes = TRUE,
+  lwd = 2,
+  lty = 1,
+  main = "ROC Curves of Candidate Logistic Models"
+)
+
+plot(roc_m2, add = TRUE, lwd = 2, lty = 2)
+plot(roc_m3, add = TRUE, lwd = 2, lty = 3)
+
+abline(a = 0, b = 1, lty = 4)
+
+legend(
+  "bottomright",
+  legend = c(
+    paste0("M1 (AUC = ", round(auc(roc_m1), 3), ")"),
+    paste0("M2 (AUC = ", round(auc(roc_m2), 3), ")"),
+    paste0("M3 (AUC = ", round(auc(roc_m3), 3), ")")
+  ),
+  lwd = 2,
+  lty = c(1, 2, 3)
+)
+```
+
+```{r}
+# 10-fold cross-validation for M1, M2, M3
+
+set.seed(2026)
+
+folds <- createFolds(
+  train_model$success,
+  k = 10,
+  returnTrain = FALSE
+)
+
+cv_auc <- function(formula, data, folds) {
+
+  auc_values <- numeric(length(folds))
+
+  for (i in seq_along(folds)) {
+
+    valid_index <- folds[[i]]
+
+    cv_train <- data[-valid_index, ]
+    cv_valid <- data[valid_index, ]
+
+    model <- glm(
+      formula,
+      data = cv_train,
+      family = binomial
+    )
+
+    probs <- predict(
+      model,
+      newdata = cv_valid,
+      type = "response"
+    )
+
+    roc_obj <- roc(
+      cv_valid$success,
+      probs,
+      levels = c("No", "Yes"),
+      direction = "<",
+      quiet = TRUE
+    )
+
+    auc_values[i] <- as.numeric(auc(roc_obj))
+  }
+
+  auc_values
+}
+
+cv_m1_auc <- cv_auc(form_m1, train_model, folds)
+cv_m2_auc <- cv_auc(form_m2, train_model, folds)
+cv_m3_auc <- cv_auc(form_m3, train_model, folds)
+
+cv_results <- tibble(
+  Model = c("M1", "M2", "M3"),
+  Mean_AUC = c(
+    mean(cv_m1_auc),
+    mean(cv_m2_auc),
+    mean(cv_m3_auc)
+  ),
+  SD_AUC = c(
+    sd(cv_m1_auc),
+    sd(cv_m2_auc),
+    sd(cv_m3_auc)
+  )
+)
+
+cv_results
+```
+
+```{r}
+cv_plot_data <- tibble(
+  M1 = cv_m1_auc,
+  M2 = cv_m2_auc,
+  M3 = cv_m3_auc
+) %>%
+  pivot_longer(
+    everything(),
+    names_to = "Model",
+    values_to = "AUC"
+  )
+
+ggplot(cv_plot_data, aes(x = Model, y = AUC)) +
+  geom_boxplot() +
+  geom_jitter(width = 0.08, size = 2) +
+  labs(
+    title = "10-Fold Cross-Validated AUC",
+    x = "Model",
+    y = "AUC"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Stepwise logistic regression
+
+step_m3 <- step(
+  m3,
+  direction = "both",
+  trace = FALSE
+)
+
+summary(step_m3)
+```
+
+```{r}
+stepwise_comparison <- tibble(
+  Model = c("M3 Full", "M3 Stepwise"),
+  AIC = c(
+    AIC(m3),
+    AIC(step_m3)
+  ),
+  Parameters = c(
+    length(coef(m3)),
+    length(coef(step_m3))
+  )
+)
+
+stepwise_comparison
+
+formula(step_m3)
+```
+
+```{r}
+ggplot(
+  stepwise_comparison,
+  aes(
+    x = Parameters,
+    y = AIC,
+    label = Model
+  )
+) +
+  geom_point(size = 4) +
+  geom_text(
+    nudge_y = 3,
+    nudge_x = 0.4,
+    size = 4
+  ) +
+  labs(
+    title = "Full M3 vs Stepwise Logistic Model",
+    x = "Number of Parameters",
+    y = "AIC"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Prepare model matrix for penalized regression
+
+x_train <- model.matrix(
+  form_m3,
+  data = train_model
+)[, -1]
+
+y_train <- ifelse(
+  train_model$success == "Yes",
+  1, 0
+)
+```
+
+```{r}
+# Lasso logistic regression
+
+set.seed(2025)
+
+cv_lasso <- cv.glmnet(
+  x = x_train,
+  y = y_train,
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "auc"
+)
+
+cv_lasso$lambda.min
+cv_lasso$lambda.1se
+```
+
+```{r}
+lasso_model <- glmnet(
+  x = x_train,
+  y = y_train,
+  family = "binomial",
+  alpha = 1,
+  lambda = cv_lasso$lambda.min
+)
+```
+
+```{r}
+# Variables selected by Lasso at lambda.min
+
+lasso_coef <- coef(cv_lasso, s = "lambda.min")
+
+lasso_selected <- as.matrix(lasso_coef)
+
+lasso_selected <- data.frame(
+  Variable = rownames(lasso_selected),
+  Coefficient = as.numeric(lasso_selected)
+) %>%
+  filter(Coefficient != 0)
+
+lasso_selected
+```
+```{r}
+# Compare lambda.min and lambda.1se
+
+idx_min <- which.min(
+  abs(cv_lasso$lambda - cv_lasso$lambda.min)
+)
+
+idx_1se <- which.min(
+  abs(cv_lasso$lambda - cv_lasso$lambda.1se)
+)
+
+lasso_lambda_comparison <- tibble(
+  Lambda = c("lambda.min", "lambda.1se"),
+  Value = c(
+    cv_lasso$lambda.min,
+    cv_lasso$lambda.1se
+  ),
+  CV_AUC = c(
+    cv_lasso$cvm[idx_min],
+    cv_lasso$cvm[idx_1se]
+  ),
+  Nonzero_Coefficients = c(
+    cv_lasso$nzero[idx_min],
+    cv_lasso$nzero[idx_1se]
+  )
+)
+
+lasso_lambda_comparison
+```
+
+```{r}
+# Variables selected by Lasso at lambda.1se
+
+coef_1se <- coef(cv_lasso, s = "lambda.1se")
+
+lasso_selected_1se <- data.frame(
+  Variable = rownames(as.matrix(coef_1se)),
+  Coefficient = as.numeric(as.matrix(coef_1se))
+) %>%
+  filter(Coefficient != 0)
+
+lasso_selected_1se
+
+# Number of predictors selected (excluding the intercept)
+nrow(lasso_selected_1se) - 1
+```
+```{r}
+old_par <- par(no.readonly = TRUE)
+
+par(mar = c(5, 5, 7, 2) + 0.1)
+
+plot(
+  cv_lasso,
+  main = "",
+  xlab = expression(-Log(lambda)),
+  ylab = "AUC"
+)
+
+title(
+  main = "10-Fold Cross-Validation for Lasso Logistic Regression",
+  line = 4,
+  cex.main = 1.2
+)
+
+par(old_par)
+```
+
+```{r}
+# Ridge logistic regression
+
+set.seed(2025)
+
+cv_ridge <- cv.glmnet(
+  x = x_train,
+  y = y_train,
+  family = "binomial",
+  alpha = 0,
+  nfolds = 10,
+  type.measure = "auc"
+)
+
+cv_ridge$lambda.min
+cv_ridge$lambda.1se
+```
+
+```{r}
+old_par <- par(no.readonly = TRUE)
+
+par(mar = c(5, 5, 7, 2) + 0.1)
+
+plot(
+  cv_ridge,
+  main = "",
+  xlab = expression(-Log(lambda)),
+  ylab = "AUC"
+)
+
+title(
+  main = "10-Fold Cross-Validation for Ridge Logistic Regression",
+  line = 4,
+  cex.main = 1.2
+)
+
+par(old_par)
+```
+
+```{r}
+idx_ridge_min <- which.min(
+  abs(cv_ridge$lambda - cv_ridge$lambda.min)
+)
+
+ridge_cv_auc <- cv_ridge$cvm[idx_ridge_min]
+
+ridge_results <- tibble(
+  Model = "Ridge Logistic",
+  Lambda = cv_ridge$lambda.min,
+  CV_AUC = ridge_cv_auc
+)
+
+ridge_results
+```
+
+```{r}
+# Prepare test matrix
+
+x_test <- model.matrix(
+  form_m3,
+  data = test_model
+)[, -1]
+
+# Make sure train and test columns are identical
+x_test <- x_test[, colnames(x_train), drop = FALSE]
+
+y_test <- ifelse(
+  test_model$success == "Yes",
+  1, 0
+)
+```
+
+```{r}
+# Predicted probabilities on the test set
+
+prob_stepwise <- predict(
+  step_m3,
+  newdata = test_model,
+  type = "response"
+)
+
+prob_lasso <- as.numeric(
+  predict(
+    cv_lasso,
+    newx = x_test,
+    s = "lambda.1se",
+    type = "response"
+  )
+)
+
+prob_ridge <- as.numeric(
+  predict(
+    cv_ridge,
+    newx = x_test,
+    s = "lambda.min",
+    type = "response"
+  )
+)
+
+length(prob_stepwise)
+length(prob_lasso)
+length(prob_ridge)
+nrow(test_model)
+```
+
+```{r}
+# ROC and AUC on the test set
+
+roc_stepwise <- roc(
+  test_model$success,
+  prob_stepwise,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+roc_lasso <- roc(
+  test_model$success,
+  prob_lasso,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+roc_ridge <- roc(
+  test_model$success,
+  prob_ridge,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+test_auc_results <- tibble(
+  Model = c(
+    "Stepwise Logistic",
+    "Lasso Logistic",
+    "Ridge Logistic"
+  ),
+  Test_AUC = c(
+    as.numeric(auc(roc_stepwise)),
+    as.numeric(auc(roc_lasso)),
+    as.numeric(auc(roc_ridge))
+  )
+)
+
+test_auc_results
+```
+
+```{r}
+# Confusion matrices on the test set (default 0.50 threshold)
+
+pred_stepwise <- factor(
+  ifelse(prob_stepwise >= 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+pred_lasso <- factor(
+  ifelse(prob_lasso >= 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+pred_ridge <- factor(
+  ifelse(prob_ridge >= 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+cm_stepwise <- confusionMatrix(
+  data = pred_stepwise,
+  reference = test_model$success,
+  positive = "Yes"
+)
+
+cm_lasso <- confusionMatrix(
+  data = pred_lasso,
+  reference = test_model$success,
+  positive = "Yes"
+)
+
+cm_ridge <- confusionMatrix(
+  data = pred_ridge,
+  reference = test_model$success,
+  positive = "Yes"
+)
+
+cm_stepwise
+cm_lasso
+cm_ridge
+```
+
+```{r}
+final_comparison <- tibble(
+  Model = c(
+    "Stepwise Logistic",
+    "Lasso Logistic",
+    "Ridge Logistic"
+  ),
+
+  AUC = c(
+    as.numeric(auc(roc_stepwise)),
+    as.numeric(auc(roc_lasso)),
+    as.numeric(auc(roc_ridge))
+  ),
+
+  Accuracy = c(
+    as.numeric(cm_stepwise$overall["Accuracy"]),
+    as.numeric(cm_lasso$overall["Accuracy"]),
+    as.numeric(cm_ridge$overall["Accuracy"])
+  ),
+
+  Sensitivity = c(
+    as.numeric(cm_stepwise$byClass["Sensitivity"]),
+    as.numeric(cm_lasso$byClass["Sensitivity"]),
+    as.numeric(cm_ridge$byClass["Sensitivity"])
+  ),
+
+  Specificity = c(
+    as.numeric(cm_stepwise$byClass["Specificity"]),
+    as.numeric(cm_lasso$byClass["Specificity"]),
+    as.numeric(cm_ridge$byClass["Specificity"])
+  )
+)
+
+final_comparison
+```
+
+```{r}
+plot(
+  roc_stepwise,
+  legacy.axes = TRUE,
+  lwd = 2,
+  lty = 1,
+  main = "ROC Curves on the Test Set"
+)
+
+plot(roc_lasso, add = TRUE, lwd = 2, lty = 2)
+plot(roc_ridge, add = TRUE, lwd = 2, lty = 3)
+
+abline(a = 0, b = 1, lty = 4)
+
+legend(
+  "bottomright",
+  legend = c(
+    paste0("Stepwise (AUC = ", round(auc(roc_stepwise), 3), ")"),
+    paste0("Lasso (AUC = ", round(auc(roc_lasso), 3), ")"),
+    paste0("Ridge (AUC = ", round(auc(roc_ridge), 3), ")")
+  ),
+  lty = c(1, 2, 3),
+  lwd = 2
+)
+```
+
+```{r}
+# Choose the optimal threshold from the training data
+
+prob_stepwise_train <- predict(
+  step_m3,
+  newdata = train_model,
+  type = "response"
+)
+
+roc_stepwise_train <- roc(
+  train_model$success,
+  prob_stepwise_train,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+best_coords <- coords(
+  roc_stepwise_train,
+  x = "best",
+  best.method = "youden",
+  ret = c("threshold", "sensitivity", "specificity"),
+  transpose = FALSE
+)
+
+best_coords
+```
+
+```{r}
+# Extract a single numeric threshold
+best_threshold <- as.numeric(best_coords$threshold[1])
+
+best_threshold
+
+# Apply the optimized threshold to the test set
+pred_stepwise_opt <- factor(
+  ifelse(
+    prob_stepwise >= best_threshold,
+    "Yes",
+    "No"
+  ),
+  levels = c("No", "Yes")
+)
+
+# Confusion matrix with the optimized threshold
+cm_stepwise_opt <- confusionMatrix(
+  data = pred_stepwise_opt,
+  reference = test_model$success,
+  positive = "Yes"
+)
+
+cm_stepwise_opt
+```
+
+```{r}
+# Final threshold comparison
+
+threshold_comparison <- tibble(
+  Threshold = c(
+    "0.50",
+    paste0("Optimized (", round(best_threshold, 3), ")")
+  ),
+
+  Accuracy = c(
+    as.numeric(cm_stepwise$overall["Accuracy"]),
+    as.numeric(cm_stepwise_opt$overall["Accuracy"])
+  ),
+
+  Sensitivity = c(
+    as.numeric(cm_stepwise$byClass["Sensitivity"]),
+    as.numeric(cm_stepwise_opt$byClass["Sensitivity"])
+  ),
+
+  Specificity = c(
+    as.numeric(cm_stepwise$byClass["Specificity"]),
+    as.numeric(cm_stepwise_opt$byClass["Specificity"])
+  ),
+
+  Balanced_Accuracy = c(
+    as.numeric(cm_stepwise$byClass["Balanced Accuracy"]),
+    as.numeric(cm_stepwise_opt$byClass["Balanced Accuracy"])
+  )
+)
+
+threshold_comparison
+```
+
+```{r}
+# Confusion matrix plot for the final model
+
+cm_plot_data <- as.data.frame(cm_stepwise_opt$table)
+
+ggplot(
+  cm_plot_data,
+  aes(
+    x = Reference,
+    y = Prediction,
+    fill = Freq
+  )
+) +
+  geom_tile() +
+  geom_text(
+    aes(label = Freq),
+    size = 6
+  ) +
+  labs(
+    title = "Confusion Matrix of the Final Stepwise Logistic Model",
+    subtitle = paste0(
+      "Optimized threshold = ",
+      round(best_threshold, 3)
+    ),
+    x = "Actual Outcome",
+    y = "Predicted Outcome"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Interpretation of the final model: odds ratios from the stepwise logistic model
+
+odds_ratios <- broom::tidy(
+  step_m3,
+  conf.int = TRUE,
+  exponentiate = TRUE
+) %>%
+  transmute(
+    Term = term,
+    Odds_Ratio = round(estimate, 3),
+    CI_Lower = round(conf.low, 3),
+    CI_Upper = round(conf.high, 3),
+    p_value = signif(p.value, 3)
+  ) %>%
+  arrange(p_value)
+
+odds_ratios
+```
+
+```{r}
+options(scipen = 999)
+
+odds_ratios <- broom::tidy(
+  step_m3,
+  conf.int = TRUE,
+  exponentiate = TRUE
+) %>%
+  # 1. Фильтруем по ИСХОДНЫМ именам колонок (term и p.value)
+  filter(term != "(Intercept)", p.value < 0.05) %>%
+  
+  # 2. Переименовываем и округляем
+  transmute(
+    Term = term,
+    Odds_Ratio = round(estimate, 3),
+    CI_Lower = round(conf.low, 3),
+    CI_Upper = round(conf.high, 3),
+    p_value = round(p.value, 3)
+  ) %>%
+  
+  # 3. Сортируем по силе влияния (Odds_Ratio) или по значимости (p_value)
+  arrange(desc(Odds_Ratio))
+
+# Выводим как обычный data.frame, чтобы не резались колонки на экране
+data.frame(odds_ratios)
+```
+
+
+```{r}
+# Statistically significant associations only (excluding the intercept)
+
+odds_ratios_significant <- odds_ratios %>%
+  filter(Term != "(Intercept)", p_value < 0.05) %>%
+  arrange(desc(Odds_Ratio))
+
+odds_ratios_significant
+```
