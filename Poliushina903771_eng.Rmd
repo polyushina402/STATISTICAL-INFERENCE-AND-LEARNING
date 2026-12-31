@@ -287,6 +287,26 @@ print(region_grouped_summary, n = Inf)
 ```
 
 ```{r}
+# Group rare platform names (Ari Kovani, Bulusum and Ideanest) into "other"
+df_model <- df_model %>%
+  mutate(
+    platform_chr = trimws(as.character(platform_name)),
+    platform_name = factor(case_when(
+      is.na(platform_chr) | platform_chr == "" ~ "other",
+      tolower(platform_chr) %in% c(
+        "arıkovanı",
+        "buluşum",
+        "ideanest"
+      ) ~ "other",
+      TRUE ~ platform_chr
+    ))
+  ) %>%
+  select(-platform_chr)
+
+table(df_model$platform_name, useNA = "ifany")
+```
+
+```{r}
 
 names(df_model)
 
@@ -368,7 +388,6 @@ form_m1 <- success ~
   log_funding_goal +
   duration_days +
   platform_name +
-  crowdfunding_type +
   category_grouped +
   funding_model
 
@@ -376,7 +395,6 @@ form_m2 <- success ~
   log_funding_goal +
   duration_days +
   platform_name +
-  crowdfunding_type +
   category_grouped +
   funding_model +
   promo_video +
@@ -396,7 +414,6 @@ form_m3 <- success ~
   log_funding_goal +
   duration_days +
   platform_name +
-  crowdfunding_type +
   category_grouped +
   funding_model +
   promo_video +
